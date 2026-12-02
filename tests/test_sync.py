@@ -183,3 +183,28 @@ def test_verified_events_is_a_pure_function():
         (["manager_approved", "owner_approved"], [])
     assert sync.verified_events(labels, {"approved::manager": "priya", "approved::owner": "priya"}, usernames) == \
         (["manager_approved"], ["approved::owner"])
+
+
+def test_a_failed_status_label_update_still_notifies_and_does_not_stop_the_poll(gl, monkeypatch):
+    first = _file("tableau", "read")
+    second = _file("snowflake", "read")
+    _label(gl, first, "approved::manager", by="priya")
+    _label(gl, second, "approved::manager", by="priya")
+
+    update_labels = gl.update_labels
+
+    def flaky_update_labels(iid, add=(), remove=(), user=None):
+        if iid == first["gitlab_issue_iid"]:
+            raise gitlab_client.GitLabError("GitLab returned 502")
+        return update_labels(iid, add, remove, user)
+
+    monkeypatch.setattr(gl, "update_labels", flaky_update_labels)
+    notify = MagicMock()
+    changes = sync.sync_once(gl, notify)
+
+    assert [c["request_id"] for c in changes] == [first["id"], second["id"]]
+    assert _status(first["id"])["status"] == _status(second["id"])["status"] == "approved"
+    assert notify.call_count == 2  # the status moved in the database, so the employee hears about it either way
+    assert "status::approved" in gl.get_labels(second["gitlab_issue_iid"])
+    [failure] = [a["detail"] for a in _audit(first["id"], "label_update_failed")]
+    assert failure["add"] == ["status::approved"] and "502" in failure["error"]

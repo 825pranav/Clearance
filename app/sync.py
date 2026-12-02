@@ -95,7 +95,15 @@ def sync_once(gl, notify=None) -> list[dict]:
             new_status = db.advance(row["id"], event, actor="sync").status
         if new_status == old_status:
             continue
-        gl.update_labels(row["gitlab_issue_iid"], add=[f"status::{new_status}"], remove=[f"status::{old_status}"])
+        # The database has already moved, so a failed label update must not skip the notification: the next
+        # poll sees no change and would never send it.
+        add, remove = [f"status::{new_status}"], [f"status::{old_status}"]
+        try:
+            gl.update_labels(row["gitlab_issue_iid"], add=add, remove=remove)
+        except Exception as exc:
+            log.exception("could not update the status label for request %s", row["id"])
+            db.audit("label_update_failed", "sync", {"add": add, "remove": remove, "error": str(exc)},
+                     request_id=row["id"])
         changes.append({"request_id": row["id"], "from": old_status, "to": new_status})
         if notify:
             system = db.resolve_system(row["system_key"])
