@@ -107,3 +107,26 @@ def test_database_rejects_a_second_open_request_directly(gl):
     with pytest.raises(psycopg.errors.UniqueViolation):
         db.insert_request(*args, status="partially_approved")
     db.insert_request(*args, status="rejected")  # closed states do not count
+
+
+def test_reconcile_skips_a_row_gitlab_fails_on_and_retries_it_next_time(gl, monkeypatch):
+    gl.fail_before_create = True
+    tools.create_access_request(ALEX, "snowflake", "read", REASON)
+    tools.create_access_request(ALEX, "tableau", "read", REASON)
+    _age_filing_rows()
+    first, second = _rows()
+
+    find_issue = gl.find_issue
+
+    def flaky_find_issue(text):
+        if str(first["idempotency_key"]) in text:
+            raise gitlab_client.GitLabError("GitLab timed out")
+        return find_issue(text)
+
+    monkeypatch.setattr(gl, "find_issue", flaky_find_issue)
+    assert sync.reconcile(gl) == [second["id"]]
+    assert {r["id"]: r["status"] for r in _rows()} == {first["id"]: "filing", second["id"]: "failed"}
+
+    monkeypatch.setattr(gl, "find_issue", find_issue)  # GitLab is back
+    assert sync.reconcile(gl) == [first["id"]]
+    _assert_consistent(gl)

@@ -53,10 +53,18 @@ def verified_events(labels: list[str], adders: dict[str, str], usernames: dict[s
 
 
 def reconcile(gl, older_than_seconds: int = STUCK_FILING_SECONDS) -> list[int]:
-    """Repair requests left in `filing` by a crash between the database insert and the GitLab call."""
+    """Repair requests left in `filing` by a crash between the database insert and the GitLab call.
+
+    If GitLab fails while checking a row, that row stays in `filing` and is tried again on the next poll.
+    It is never marked failed on a lookup error, because its issue may exist.
+    """
     repaired = []
     for row in db.requests_stuck_filing(older_than_seconds):
-        issue = gl.find_issue(gitlab_client.idempotency_marker(row["idempotency_key"]))
+        try:
+            issue = gl.find_issue(gitlab_client.idempotency_marker(row["idempotency_key"]))
+        except Exception:
+            log.exception("could not look up the issue for stuck request %s; will retry", row["id"])
+            continue
         if issue:
             db.attach_issue(row["id"], issue["iid"], issue["url"])
             db.advance(row["id"], "issue_created", actor="reconcile")
